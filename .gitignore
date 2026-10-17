@@ -34,3 +34,8 @@ plans/reports/*/_RESEARCH_ARTIFACTS/cc-capture/
 /scripts/verify-taste-fix/
 /scripts/verify-cline/
 /map_config.py
+
+# Machine-local agent notes — live worktree paths and per-box state, not product
+# (companion to AGENTS.md; docs/decisions.md #54). The rules are committed.
+/AGENTS.local.md
+/CLAUDE.local.md
