@@ -22,5 +22,6 @@ var Registry = []Adapter{
 	{Name: "Cursor", Capture: "recall-only", Injection: "MCP + rules", Install: "palate serve (MCP)", Verified: false},
 	{Name: "Windsurf", Capture: "recall-only", Injection: "MCP + rules", Install: "palate serve (MCP)", Verified: false},
 	{Name: "OpenWebUI", Capture: "recall-only", Injection: "@tool bridge", Install: "palate serve (MCP)", Verified: false},
+	{Name: "Orca Bots", Capture: "recall-only (MCP + bot-mcps)", Injection: "MCP recall + owner-lens hydration", Install: "sync-orca-bot.sh (palate serve MCP)", Verified: false},
 	{Name: "Generic MCP", Capture: "recall-only", Injection: "stdio/SSE", Install: "palate serve", Verified: false},
 }

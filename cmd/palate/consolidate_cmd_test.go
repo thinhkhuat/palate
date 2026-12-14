@@ -451,3 +451,15 @@ func TestFailedAttemptEventStillReported(t *testing.T) {
 		t.Fatalf("it must not be reported twice: %q", n2)
 	}
 }
+
+func TestConsolidateDryRunRefusesMutationWithoutRetireVerbatim(t *testing.T) {
+	calls, _ := dreamSetup(t, []map[string]interface{}{{"type": "rescore", "id": "d00", "confidence": 0.9, "reason": "test"}})
+	seedDistilled(t, 2)
+	_, err := runCLI(t, "consolidate", "--dry-run")
+	if err == nil {
+		t.Fatal("consolidate --dry-run without --retire-verbatim must fail instead of silently mutating")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 gateway calls on --dry-run refusal, got %d", calls.Load())
+	}
+}

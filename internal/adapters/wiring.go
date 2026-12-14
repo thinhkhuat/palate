@@ -167,6 +167,64 @@ func wiringCline() Wiring {
 	return Wiring{State: WiringNotWired}
 }
 
+func botConfigHasPalate(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var root map[string]interface{}
+	if err := json.Unmarshal(data, &root); err != nil {
+		return false
+	}
+	for _, key := range []string{"mcpServers", "servers"} {
+		switch servers := root[key].(type) {
+		case map[string]interface{}:
+			if _, ok := servers["palate"]; ok {
+				return true
+			}
+		case []interface{}:
+			for _, item := range servers {
+				if m, ok := item.(map[string]interface{}); ok {
+					if name, _ := m["name"].(string); name == "palate" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func wiringOrcaBots() Wiring {
+	dir, ok := homePath(".orca", "bots")
+	if !ok || !dirPresent(dir) {
+		return Wiring{State: WiringAbsent}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return Wiring{State: WiringNotWired}
+	}
+	total, wired := 0, 0
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		botDir := filepath.Join(dir, e.Name())
+		if _, err := os.Stat(filepath.Join(botDir, "bot.json")); err != nil {
+			continue
+		}
+		total++
+		if botConfigHasPalate(filepath.Join(botDir, ".orca", "bot-tools.json")) ||
+			botConfigHasPalate(filepath.Join(botDir, ".agents", "plugins", "bot-mcps", "mcp_config.json")) {
+			wired++
+		}
+	}
+	if total == 0 || wired == 0 {
+		return Wiring{State: WiringNotWired}
+	}
+	return Wiring{State: WiringWired, Detail: fmt.Sprintf("%d/%d bots wired (MCP stdio / bot-mcps)", wired, total)}
+}
+
 // LiveWiring returns the live wiring snapshot keyed by Registry names.
 // Harnesses without a dedicated detector report NotWired: they are MCP
 // adapters, and nothing can be wired unless `palate serve` is configured in
@@ -178,6 +236,7 @@ func LiveWiring() map[string]Wiring {
 		"ZCode":        wiringZCode(),
 		"Codex":        wiringCodex(),
 		"Cline":        wiringCline(),
+		"Orca Bots":    wiringOrcaBots(),
 	}
 	for _, a := range Registry {
 		if _, ok := out[a.Name]; !ok {

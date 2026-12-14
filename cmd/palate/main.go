@@ -923,6 +923,9 @@ func cmdConsolidate() *cobra.Command {
 				fmt.Printf("retired %d verbatim rows (backup above, audit in events as consolidate_retire)\n", len(retired))
 				return nil
 			}
+			if dryRun {
+				return fmt.Errorf("consolidate: --dry-run is only supported with --retire-verbatim (no changes made)")
+			}
 			cfg := loadConfig()
 			if !cfg.LLMConfigured() {
 				return fmt.Errorf("consolidate: no LLM gateway configured (PALATE_LLM_ENDPOINT/PALATE_LLM_MODEL)")

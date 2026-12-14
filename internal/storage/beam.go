@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type Memory struct {
@@ -176,16 +177,62 @@ func recallRecent(conn *sql.DB, limit int) ([]RecallResult, error) {
 	return out, nil
 }
 
-func ftsSearch(conn *sql.DB, query string, limit int) ([]RecallResult, error) {
-	q := strings.ReplaceAll(query, `"`, `""`)
-	rows, err := conn.Query(`
-		SELECT w.id, w.content, w.importance, rank
-		FROM fts_working f
-		JOIN working_memory w ON w.rowid = f.rowid
-		WHERE fts_working MATCH ?
-		ORDER BY rank LIMIT ?`, q, limit)
+// tokenizeFTSQuery splits a free-form query into safe Unicode alphanumeric
+// tokens so punctuation (-, :, /, quotes, parens) never breaks FTS5 MATCH syntax.
+func tokenizeFTSQuery(query string) []string {
+	var tokens []string
+	var cur strings.Builder
+	seen := make(map[string]bool)
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		tok := cur.String()
+		cur.Reset()
+		low := strings.ToLower(tok)
+		if !seen[low] {
+			seen[low] = true
+			tokens = append(tokens, tok)
+		}
+	}
+	for _, r := range query {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+func buildFTSMatch(tokens []string, op string) string {
+	if len(tokens) == 0 {
+		return ""
+	}
+	quoted := make([]string, len(tokens))
+	for i, tok := range tokens {
+		quoted[i] = `"` + strings.ReplaceAll(tok, `"`, `""`) + `"`
+	}
+	if op == "OR" {
+		return strings.Join(quoted, " OR ")
+	}
+	return strings.Join(quoted, " ")
+}
+
+func ftsTableQuery(conn *sql.DB, ftsTable, baseTable, matchExpr string, limit int, scale float64) []RecallResult {
+	if matchExpr == "" {
+		return nil
+	}
+	q := fmt.Sprintf(`
+		SELECT b.id, b.content, b.importance, rank
+		FROM %s f
+		JOIN %s b ON b.rowid = f.rowid
+		WHERE %s MATCH ?
+		ORDER BY rank LIMIT ?`, ftsTable, baseTable, ftsTable)
+	rows, err := conn.Query(q, matchExpr, limit)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	defer rows.Close()
 	var out []RecallResult
@@ -195,28 +242,29 @@ func ftsSearch(conn *sql.DB, query string, limit int) ([]RecallResult, error) {
 		if err := rows.Scan(&r.ID, &r.Content, &r.Importance, &rank); err != nil {
 			continue
 		}
-		r.Score = 1.0 / (1.0 + math.Abs(rank))
-		r.Table = "working_memory"
+		r.Score = (1.0 / (1.0 + math.Abs(rank))) * scale
+		r.Table = baseTable
 		out = append(out, r)
 	}
-	rows2, err := conn.Query(`
-		SELECT e.id, e.content, e.importance, rank
-		FROM fts_episodic f
-		JOIN episodic_memory e ON e.rowid = f.rowid
-		WHERE fts_episodic MATCH ?
-		ORDER BY rank LIMIT ?`, q, limit)
-	if err == nil {
-		defer rows2.Close()
-		for rows2.Next() {
-			var r RecallResult
-			var rank float64
-			if err := rows2.Scan(&r.ID, &r.Content, &r.Importance, &rank); err != nil {
-				continue
-			}
-			r.Score = 1.0 / (1.0 + math.Abs(rank))
-			r.Table = "episodic_memory"
-			out = append(out, r)
-		}
+	return out
+}
+
+func ftsSearch(conn *sql.DB, query string, limit int) ([]RecallResult, error) {
+	tokens := tokenizeFTSQuery(query)
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	andExpr := buildFTSMatch(tokens, "AND")
+	out := append(
+		ftsTableQuery(conn, "fts_working", "working_memory", andExpr, limit, 1.0),
+		ftsTableQuery(conn, "fts_episodic", "episodic_memory", andExpr, limit, 1.0)...,
+	)
+	if len(out) == 0 && len(tokens) > 1 {
+		orExpr := buildFTSMatch(tokens, "OR")
+		out = append(
+			ftsTableQuery(conn, "fts_working", "working_memory", orExpr, limit, 0.6),
+			ftsTableQuery(conn, "fts_episodic", "episodic_memory", orExpr, limit, 0.6)...,
+		)
 	}
 	return out, nil
 }
@@ -234,28 +282,13 @@ func recallPreferencesWithDecay(conn *sql.DB, query string, limit int, includeCo
 }
 
 func recallPreferencesFull(conn *sql.DB, query string, limit int, includeConflicts bool, asOf *time.Time, opts RecallOptions) ([]RecallResult, error) {
-	q := "%" + query + "%"
 	filter := ""
 	if !includeConflicts {
-		filter = ` AND id NOT IN (SELECT c.conflicting_id FROM conflicts c JOIN preferences loser ON loser.id=c.conflicting_id JOIN preferences winner ON winner.id=c.preference_id WHERE c.resolved_at IS NULL AND loser.confidence < winner.confidence)
-		          AND id NOT IN (SELECT c.preference_id FROM conflicts c JOIN preferences loser ON loser.id=c.preference_id JOIN preferences winner ON winner.id=c.conflicting_id WHERE c.resolved_at IS NULL AND loser.confidence < winner.confidence)`
+		filter = ` AND p.id NOT IN (SELECT c.conflicting_id FROM conflicts c JOIN preferences loser ON loser.id=c.conflicting_id JOIN preferences winner ON winner.id=c.preference_id WHERE c.resolved_at IS NULL AND loser.confidence < winner.confidence)
+		          AND p.id NOT IN (SELECT c.preference_id FROM conflicts c JOIN preferences loser ON loser.id=c.preference_id JOIN preferences winner ON winner.id=c.conflicting_id WHERE c.resolved_at IS NULL AND loser.confidence < winner.confidence)`
 	}
-	rows, err := conn.Query(`
-		SELECT id, statement, confidence, importance, last_reinforced_at FROM preferences
-		WHERE valid_until IS NULL AND (statement LIKE ? OR category LIKE ?)`+filter+`
-		ORDER BY confidence * importance DESC LIMIT ?`, q, q, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []RecallResult
-	for rows.Next() {
-		var id, stmt string
-		var conf, imp float64
-		var lastReinforced string
-		if err := rows.Scan(&id, &stmt, &conf, &imp, &lastReinforced); err != nil {
-			continue
-		}
+
+	scorePref := func(conf, imp float64, lastReinforced string, mult float64) float64 {
 		eff := conf
 		if asOf != nil && opts.HalfLifeHours > 0 {
 			eff = decayAt(conf, opts.CFloor, opts.HalfLifeHours, lastReinforced, *asOf)
@@ -264,7 +297,83 @@ func recallPreferencesFull(conn *sql.DB, query string, limit int, includeConflic
 		if opts.Freshness.Enabled {
 			fresh = freshnessWeight(lastReinforced, asOf, opts.Freshness)
 		}
-		out = append(out, RecallResult{ID: id, Content: stmt, Score: eff * imp * fresh, Table: "preferences", Importance: imp})
+		return eff * imp * fresh * mult
+	}
+
+	best := make(map[string]RecallResult)
+	addHit := func(id, stmt string, score, imp float64) {
+		if prev, ok := best[id]; !ok || score > prev.Score {
+			best[id] = RecallResult{ID: id, Content: stmt, Score: score, Table: "preferences", Importance: imp}
+		}
+	}
+
+	queryFTS := func(matchExpr string, mult float64) {
+		if matchExpr == "" {
+			return
+		}
+		rows, err := conn.Query(`
+			SELECT p.id, p.statement, p.confidence, p.importance, p.last_reinforced_at, rank
+			FROM fts_preferences f
+			JOIN preferences p ON p.rowid = f.rowid
+			WHERE p.valid_until IS NULL AND fts_preferences MATCH ?`+filter+`
+			ORDER BY rank LIMIT ?`, matchExpr, limit*2)
+		if err != nil {
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, stmt, lastReinforced string
+			var conf, imp, rank float64
+			if err := rows.Scan(&id, &stmt, &conf, &imp, &lastReinforced, &rank); err != nil {
+				continue
+			}
+			// Blend FTS BM25 relevance modestly with preference confidence/importance so
+			// higher-confidence matches still lead while preserving lexical ranking.
+			bm25Boost := 0.75 + 0.25/(1.0+math.Abs(rank))
+			addHit(id, stmt, scorePref(conf, imp, lastReinforced, mult*bm25Boost), imp)
+		}
+	}
+
+	tokens := tokenizeFTSQuery(query)
+	if len(tokens) > 0 {
+		queryFTS(buildFTSMatch(tokens, "AND"), 1.0)
+	}
+
+	// Exact substring match preserves symbol/code-fragment queries (e.g. "1,7%", "01-").
+	q := "%" + query + "%"
+	rows, err := conn.Query(`
+		SELECT p.id, p.statement, p.confidence, p.importance, p.last_reinforced_at FROM preferences p
+		WHERE p.valid_until IS NULL AND (p.statement LIKE ? OR p.category LIKE ?)`+filter+`
+		ORDER BY p.confidence * p.importance DESC LIMIT ?`, q, q, limit)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var id, stmt, lastReinforced string
+			var conf, imp float64
+			if err := rows.Scan(&id, &stmt, &conf, &imp, &lastReinforced); err != nil {
+				continue
+			}
+			addHit(id, stmt, scorePref(conf, imp, lastReinforced, 1.0), imp)
+		}
+	}
+
+	// Multi-word OR fallback when strict AND + LIKE returned zero hits.
+	if len(best) == 0 && len(tokens) > 1 {
+		queryFTS(buildFTSMatch(tokens, "OR"), 0.5)
+	}
+
+	out := make([]RecallResult, 0, len(best))
+	for _, r := range best {
+		out = append(out, r)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }

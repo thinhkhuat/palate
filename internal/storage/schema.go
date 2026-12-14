@@ -36,7 +36,9 @@ func SetOnDirtyFlush(fn func(*sql.DB)) {
 
 // FlushIfDirty runs the registered callback once if any mutation was logged
 // since the last flush. Long-lived processes (the MCP server) call it after
-// each write tool; everything else gets it for free from Close.
+// each write tool; everything else gets it for free from Close. Also runs a
+// non-blocking PASSIVE WAL checkpoint so long-lived MCP processes do not let
+// palate.db-wal grow unboundedly.
 func FlushIfDirty() {
 	dirtyMu.Lock()
 	run := dirty && onDirtyFlush != nil && db != nil
@@ -47,7 +49,18 @@ func FlushIfDirty() {
 	dirtyMu.Unlock()
 	if run {
 		fn(conn)
+		_ = CheckpointWAL(conn)
 	}
+}
+
+// CheckpointWAL performs a non-blocking PASSIVE WAL checkpoint. Safe to call
+// while concurrent MCP servers hold read transactions open.
+func CheckpointWAL(conn *sql.DB) error {
+	if conn == nil {
+		return nil
+	}
+	_, err := conn.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	return err
 }
 
 func markDirty() {
@@ -69,7 +82,7 @@ func Open(path string) (*sql.DB, error) {
 	// modernc.org/sqlite only honours _pragma=name(value); the mattn-style
 	// _journal_mode/_busy_timeout keys are silently ignored, which left the DB in
 	// rollback-journal mode with a zero busy timeout.
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=wal_autocheckpoint(256)", path)
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -90,6 +103,7 @@ func Close() {
 	mu.Lock()
 	defer mu.Unlock()
 	if db != nil {
+		_ = CheckpointWAL(db)
 		db.Close()
 		db = nil
 	}

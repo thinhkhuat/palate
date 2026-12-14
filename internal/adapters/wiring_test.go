@@ -181,3 +181,43 @@ func TestLiveWiringCommandCodeGlobalRoundTrip(t *testing.T) {
 		t.Fatalf("after removal: want not wired, got %+v", w)
 	}
 }
+
+func TestLiveWiringOrcaBots(t *testing.T) {
+	home := fakeHome(t)
+	if w := wiringOrcaBots(); w.State != WiringAbsent {
+		t.Fatalf("empty home: want absent, got %+v", w)
+	}
+	botsRoot := filepath.Join(home, ".orca", "bots")
+	if err := os.MkdirAll(filepath.Join(botsRoot, "group-folder"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Bot without palate
+	b1 := filepath.Join(botsRoot, "alpha")
+	if err := os.MkdirAll(filepath.Join(b1, ".orca"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b1, "bot.json"), []byte(`{"name":"alpha"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if w := wiringOrcaBots(); w.State != WiringNotWired {
+		t.Fatalf("unwired bot: want not wired, got %+v", w)
+	}
+	// Wire bot 1 via bot-tools.json ("servers" array, real Orca format) and bot 2 via bot-mcps/mcp_config.json ("mcpServers" map)
+	if err := os.WriteFile(filepath.Join(b1, ".orca", "bot-tools.json"), []byte(`{"servers":[{"name":"palate","command":"palate","args":["serve"]}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b2 := filepath.Join(botsRoot, "beta")
+	if err := os.MkdirAll(filepath.Join(b2, ".agents", "plugins", "bot-mcps"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b2, "bot.json"), []byte(`{"name":"beta"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b2, ".agents", "plugins", "bot-mcps", "mcp_config.json"), []byte(`{"mcpServers":{"palate":{"command":"palate","args":["serve"]}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := wiringOrcaBots()
+	if w.State != WiringWired || w.Detail != "2/2 bots wired (MCP stdio / bot-mcps)" {
+		t.Fatalf("wired bots: got %+v", w)
+	}
+}
